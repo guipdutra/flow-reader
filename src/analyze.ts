@@ -1,4 +1,5 @@
-import { initParser, parseJava, type JavaFile, type MethodInfo, type CallSite } from "./java.js";
+import { initParser, parseJava, type JavaFile, type MethodInfo } from "./java.js";
+import { resolveCalls } from "./resolve.js";
 import { snapshot, type Snapshot } from "./git.js";
 import type { FileDiff } from "./diff.js";
 import type {
@@ -135,7 +136,8 @@ export function analyze(snap: Snapshot): FlowResult {
 
   attachOutside(outside, infos);
 
-  const { edges, unresolved } = resolveCalls(files, methods, infos);
+  const headFiles = files.map((f) => f.head).filter((x): x is JavaFile => x !== null);
+  const { edges, unresolved } = resolveCalls(headFiles, methods, infos);
   const { chains, loose } = buildChains(methods, edges);
 
   outside.sort((a, b) => a.file.localeCompare(b.file) || a.startLine - b.startLine);
@@ -292,193 +294,6 @@ function attachOutside(outside: OutsideChange[], infos: Map<string, { info: Meth
       .sort((a, b) => a.info.startLine - b.info.startLine);
     if (sameFile.length) o.attachedTo = sameFile[0].info.id;
   }
-}
-
-// ---------------------------------------------------------------- call resolution
-
-function resolveCalls(
-  files: FileCtx[],
-  methods: Record<string, ChangedMethod>,
-  infos: Map<string, { info: MethodInfo; file: JavaFile }>,
-): { edges: Edge[]; unresolved: Unresolved[] } {
-  const classes = new Map<string, { supertypes: string[]; kind: string }>();
-  for (const f of files) {
-    for (const c of f.head?.classes ?? []) {
-      classes.set(c.name, { supertypes: c.supertypes, kind: c.kind });
-      if (!classes.has(lastSeg(c.name))) classes.set(lastSeg(c.name), { supertypes: c.supertypes, kind: c.kind });
-    }
-  }
-  const supertypesOf = (className: string) => classes.get(className)?.supertypes ?? [];
-  const changed = Object.values(methods);
-  const edges: Edge[] = [];
-  const unresolved: Unresolved[] = [];
-  const seen = new Set<string>();
-  const addEdge = (e: Edge) => {
-    const k = `${e.from}->${e.to}`;
-    if (e.from === e.to || seen.has(k)) return;
-    seen.add(k);
-    edges.push(e);
-  };
-
-  for (const { info: m, file } of infos.values()) {
-    const callerIsTest = methods[m.id].isTest;
-    for (const c of m.calls) {
-      const args = resolveArgs(c, m, file);
-      const pick = (cands: ChangedMethod[]) => (cands.length > 1 ? byArgTypes(cands, args, supertypesOf) : cands);
-      const isNew = c.receiver === "new";
-      const name = isNew ? "<init>" : c.name;
-      const candidates = changed.filter(
-        (x) =>
-          x.name === name &&
-          x.arity === c.arity &&
-          x.id !== m.id &&
-          (!isNew || lastSeg(x.className) === c.name) &&
-          (callerIsTest || !x.isTest),
-      );
-      if (!candidates.length) continue;
-
-      const callText = isNew ? `new ${c.name}` : c.receiver ? `${c.receiver}.${c.name}` : c.name;
-      const fail = (reason: Unresolved["reason"], cands: ChangedMethod[]) =>
-        unresolved.push({ from: m.id, call: callText, line: c.line, candidates: cands.map((x) => x.id), reason });
-
-      if (isNew) {
-        const picked = pick(candidates);
-        if (picked.length === 1) addEdge({ from: m.id, to: picked[0].id, line: c.line });
-        else fail("overload", picked);
-        continue;
-      }
-      // Bare call, this.x(), super.x(): the method's own class family.
-      if (c.receiver === null || c.receiver === "this" || c.receiver === "super") {
-        const family = new Set<string>();
-        if (c.receiver !== "super") {
-          const parts = m.className.split(".");
-          for (let i = parts.length; i > 0; i--) family.add(parts.slice(0, i).join("."));
-        }
-        for (const s of supertypesOf(m.className)) family.add(s);
-        for (const imp of file.imports) {
-          if (imp.simpleName === c.name) {
-            const segs = imp.text.split(".");
-            if (segs.length >= 2) family.add(segs[segs.length - 2]);
-          }
-        }
-        const inFamily = pick(candidates.filter((x) => family.has(x.className) || family.has(lastSeg(x.className))));
-        if (inFamily.length === 1) addEdge({ from: m.id, to: inFamily[0].id, line: c.line });
-        else if (inFamily.length > 1) fail("overload", inFamily);
-        // Not in family: a method of an unchanged supertype or another class; not shown.
-        continue;
-      }
-
-      const type = receiverType(c, m, file);
-      if (!type) {
-        fail("unknown-receiver", candidates);
-        continue;
-      }
-      const byName = pick(candidates.filter((x) => lastSeg(x.className) === type));
-      if (byName.length === 1) {
-        addEdge({ from: m.id, to: byName[0].id, line: c.line });
-        continue;
-      }
-      if (byName.length > 1) {
-        fail("overload", byName);
-        continue;
-      }
-      const impls = candidates.filter((x) => supertypesOf(x.className).includes(type));
-      if (impls.length === 1) {
-        const kind = classes.get(type)?.kind;
-        const via = kind === "interface" || kind === undefined ? `interface ${type}` : `extends ${type}`;
-        addEdge({ from: m.id, to: impls[0].id, line: c.line, via });
-      } else if (impls.length > 1) {
-        fail("multiple-implementations", impls);
-      }
-    }
-  }
-
-  // A changed abstract method leads to its changed implementations.
-  for (const a of changed.filter((x) => x.isAbstract)) {
-    for (const impl of changed) {
-      if (impl.isAbstract || impl.name !== a.name || impl.arity !== a.arity) continue;
-      if (supertypesOf(impl.className).includes(lastSeg(a.className))) {
-        addEdge({ from: a.id, to: impl.id, line: a.startLine, via: "implementation" });
-      }
-    }
-  }
-
-  edges.sort((a, b) => a.from.localeCompare(b.from) || a.line - b.line);
-  return { edges, unresolved };
-}
-
-const BOXES: Record<string, string> = {
-  int: "Integer",
-  long: "Long",
-  boolean: "Boolean",
-  double: "Double",
-  float: "Float",
-  char: "Character",
-  short: "Short",
-  byte: "Byte",
-};
-const PRIMITIVES = new Set(Object.keys(BOXES));
-
-function resolveArgs(c: CallSite, m: MethodInfo, file: JavaFile): (string | null)[] {
-  return c.argTypes.map((t) => {
-    if (t === null || !t.startsWith("@")) return t;
-    const name = t.slice(1);
-    const field =
-      file.fields.find((f) => f.name === name && f.className === m.className) ?? file.fields.find((f) => f.name === name);
-    return field ? field.typeName : null;
-  });
-}
-
-// Final JDK types: nothing else can be passed where they are expected, and they
-// can only be passed where they (or one of their few supertypes) are expected.
-const FINAL_SUPERS: Record<string, string[]> = {
-  String: ["CharSequence", "Comparable", "Serializable", "Constable"],
-  Class: ["Type", "GenericDeclaration", "AnnotatedElement", "Serializable"],
-  Integer: ["Number", "Comparable", "Serializable"],
-  Long: ["Number", "Comparable", "Serializable"],
-  Double: ["Number", "Comparable", "Serializable"],
-  Float: ["Number", "Comparable", "Serializable"],
-  Short: ["Number", "Comparable", "Serializable"],
-  Byte: ["Number", "Comparable", "Serializable"],
-  Boolean: ["Comparable", "Serializable"],
-  Character: ["Comparable", "Serializable"],
-};
-
-function compatible(arg: string | null, param: string, supertypesOf: (c: string) => string[]): boolean {
-  if (arg === null) return true;
-  if (arg === param || param === "Object") return true;
-  if (/^[A-Z][A-Z0-9]?$/.test(param)) return true; // type variable like T, E, K
-  if (arg === "null") return !PRIMITIVES.has(param);
-  if (BOXES[arg] === param || BOXES[param] === arg) return true;
-  const widen: Record<string, string[]> = { int: ["long", "float", "double"], long: ["float", "double"], float: ["double"], char: ["int", "long"] };
-  if (widen[arg]?.includes(param)) return true;
-  if (supertypesOf(arg).includes(param)) return true;
-  if (PRIMITIVES.has(arg)) {
-    const boxed = BOXES[arg];
-    return param === "Number" ? arg !== "boolean" && arg !== "char" : FINAL_SUPERS[boxed]?.includes(param) ?? false;
-  }
-  if (PRIMITIVES.has(param) || param in FINAL_SUPERS) return false;
-  if (arg in FINAL_SUPERS) return FINAL_SUPERS[arg].includes(param);
-  return true; // relationship between two non-JDK types we can't see: don't rule it out
-}
-
-/** Keeps the overloads whose parameters accept the argument types; returns all if none or no info. */
-function byArgTypes(cands: ChangedMethod[], args: (string | null)[], supertypesOf: (c: string) => string[]): ChangedMethod[] {
-  const ok = cands.filter((x) => x.paramTypes.every((p, i) => compatible(args[i] ?? null, p, supertypesOf)));
-  return ok.length ? ok : cands;
-}
-
-function receiverType(c: CallSite, m: MethodInfo, file: JavaFile): string | undefined {
-  if (c.receiverType) return c.receiverType;
-  const r = c.receiver ?? "";
-  const name = r.startsWith("this.") ? r.slice(5) : r;
-  if (!/^[A-Za-z_$][\w$]*$/.test(name)) return undefined;
-  if (!r.startsWith("this.") && m.localTypes[name]) return m.localTypes[name];
-  const field =
-    file.fields.find((f) => f.name === name && f.className === m.className) ?? file.fields.find((f) => f.name === name);
-  if (field) return field.typeName;
-  if (/^[A-Z]/.test(name)) return name; // static call: Type.method()
-  return undefined;
 }
 
 // ---------------------------------------------------------------- chains

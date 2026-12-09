@@ -28,16 +28,28 @@ export interface CallSite {
   name: string;
   /** Receiver source text, "new" for constructor calls, null for bare calls. */
   receiver: string | null;
-  /** Receiver type when it is syntactically obvious, e.g. `new X().m()`. */
-  receiverType?: string;
+  /** The receiver as an expression to type later; null for bare calls and `new`. */
+  recv: Expr;
+  /** Constructor type as written, for `new X(...)` (generics stripped, dots kept). */
+  newType?: string;
   arity: number;
-  /**
-   * Static type of each argument when obvious: a simple type name, "@name" for an
-   * identifier to look up later (e.g. a field), "null" for the null literal, or null if unknown.
-   */
-  argTypes: (string | null)[];
+  args: Expr[];
   line: number;
 }
+
+/**
+ * Just enough of an expression to work out its static type later.
+ *  - type:      a known type as written (literals, `new X()`, casts)
+ *  - name:      an identifier that is not a local (a field, or a type for static calls)
+ *  - this:      `this`
+ *  - call:      a method call, typed by the declared return type of a changed method
+ */
+export type Expr =
+  | { kind: "type"; name: string }
+  | { kind: "name"; name: string }
+  | { kind: "this" }
+  | { kind: "call"; on: Expr; name: string; arity: number }
+  | null;
 
 export interface MethodInfo {
   id: string;
@@ -47,6 +59,8 @@ export interface MethodInfo {
   name: string;
   arity: number;
   paramTypes: string[];
+  /** Declared return type as written (dots kept); the class name for constructors. */
+  returnType: string;
   startLine: number;
   endLine: number;
   /** First line of the javadoc/comments directly above the method (or startLine). */
@@ -88,6 +102,19 @@ const TYPE_DECLS: Record<string, ClassInfo["kind"]> = {
 
 const line = (n: Node) => n.startPosition.row + 1;
 const endLine = (n: Node) => n.endPosition.row + 1;
+
+/** Type as written without generics, arrays or varargs; dots (qualifiers) kept. */
+export function typeText(text: string): string {
+  let t = text.replace(/\s+/g, "");
+  let prev = "";
+  while (prev !== t) {
+    prev = t;
+    t = t.replace(/<[^<>]*>/g, "");
+  }
+  // annotations on types, e.g. "@Nullable String"
+  t = t.replace(/@[\w.]+(\([^)]*\))?/g, "");
+  return t.replace(/\[\]/g, "").replace(/\.\.\.$/, "");
+}
 
 /** Simple type name: drops generics, package qualifiers and array brackets. */
 export function simpleType(text: string): string {
@@ -178,12 +205,12 @@ function collectTypes(node: Node, out: string[]): void {
   for (const c of node.namedChildren) {
     if (!c) continue;
     if (c.type === "type_list") collectTypes(c, out);
-    else out.push(simpleType(c.text));
+    else out.push(typeText(c.text));
   }
 }
 
 function readFields(node: Node, className: string, file: JavaFile): void {
-  const typeName = simpleType(node.childForFieldName("type")?.text ?? "");
+  const typeName = typeText(node.childForFieldName("type")?.text ?? "");
   for (const d of node.childrenForFieldName("declarator")) {
     if (!d) continue;
     file.fields.push({
@@ -207,12 +234,13 @@ function readMethod(node: Node, className: string, file: JavaFile): MethodInfo {
       if (!p) continue;
       if (p.type === "formal_parameter" || p.type === "spread_parameter") {
         const typeNode = p.childForFieldName("type") ?? p.namedChildren.find((c) => c && /type/.test(c.type));
-        const t = simpleType(typeNode?.text ?? "?");
+        const full = typeText(typeNode?.text ?? "?");
+        const t = full.split(".").pop()!;
         paramTypes.push(t);
         const nameNode =
           p.childForFieldName("name") ??
           p.namedChildren.find((c) => c?.type === "variable_declarator")?.childForFieldName("name");
-        if (nameNode) localTypes[nameNode.text] = t;
+        if (nameNode) localTypes[nameNode.text] = full;
       }
     }
   }
@@ -233,6 +261,7 @@ function readMethod(node: Node, className: string, file: JavaFile): MethodInfo {
   }
 
   const pkg = file.packageName ? `${file.packageName}.` : "";
+  const returnType = isCtor ? className : typeText(node.childForFieldName("type")?.text ?? "void");
   return {
     id: `${pkg}${className}#${name}(${paramTypes.join(",")})`,
     file: file.path,
@@ -240,6 +269,7 @@ function readMethod(node: Node, className: string, file: JavaFile): MethodInfo {
     name,
     arity: paramTypes.length,
     paramTypes,
+    returnType,
     startLine: line(node),
     endLine: endLine(node),
     spanStart,
@@ -265,22 +295,56 @@ const LITERAL_TYPES: Record<string, string> = {
   null_literal: "null",
 };
 
-function argTypes(args: Node | null, localTypes: Record<string, string>): (string | null)[] {
-  if (!args) return [];
-  return args.namedChildren
-    .filter((c): c is Node => !!c && !/comment/.test(c.type))
-    .map((a) => {
-      if (a.type in LITERAL_TYPES) return LITERAL_TYPES[a.type];
-      if (a.type === "decimal_integer_literal" || a.type === "hex_integer_literal") return /[lL]$/.test(a.text) ? "long" : "int";
-      if (a.type === "decimal_floating_point_literal") return /[fF]$/.test(a.text) ? "float" : "double";
-      if (a.type === "object_creation_expression") return simpleType(a.childForFieldName("type")?.text ?? "?");
-      if (a.type === "cast_expression") return simpleType(a.childForFieldName("type")?.text ?? "?");
-      if (a.type === "identifier") return localTypes[a.text] ?? `@${a.text}`;
-      if (a.type === "field_access" && a.childForFieldName("object")?.type === "this") {
-        return `@${a.childForFieldName("field")?.text}`;
-      }
+const QUALIFIED_TYPE = /^([a-z_$][\w$]*\.)+[A-Z][\w$]*$/;
+
+export function exprOf(n: Node | null, localTypes: Record<string, string>): Expr {
+  if (!n) return null;
+  if (n.type in LITERAL_TYPES) return { kind: "type", name: LITERAL_TYPES[n.type] };
+  switch (n.type) {
+    case "decimal_integer_literal":
+    case "hex_integer_literal":
+    case "octal_integer_literal":
+    case "binary_integer_literal":
+      return { kind: "type", name: /[lL]$/.test(n.text) ? "long" : "int" };
+    case "decimal_floating_point_literal":
+      return { kind: "type", name: /[fF]$/.test(n.text) ? "float" : "double" };
+    case "object_creation_expression":
+    case "cast_expression":
+      return { kind: "type", name: typeText(n.childForFieldName("type")?.text ?? "?") };
+    case "this":
+      return { kind: "this" };
+    case "identifier":
+      return localTypes[n.text] ? { kind: "type", name: localTypes[n.text] } : { kind: "name", name: n.text };
+    case "parenthesized_expression":
+      return exprOf(n.namedChildren.find((c) => c && !/comment/.test(c.type)) ?? null, localTypes);
+    case "field_access": {
+      const obj = n.childForFieldName("object");
+      if (obj?.type === "this") return { kind: "name", name: n.childForFieldName("field")?.text ?? "?" };
+      const text = n.text.replace(/\s+/g, "");
+      if (QUALIFIED_TYPE.test(text)) return { kind: "type", name: text };
       return null;
-    });
+    }
+    case "scoped_identifier": {
+      const text = n.text.replace(/\s+/g, "");
+      return QUALIFIED_TYPE.test(text) ? { kind: "type", name: text } : null;
+    }
+    case "method_invocation": {
+      const obj = n.childForFieldName("object");
+      return {
+        kind: "call",
+        on: obj ? exprOf(obj, localTypes) : { kind: "this" },
+        name: n.childForFieldName("name")?.text ?? "?",
+        arity: argCount(n.childForFieldName("arguments")),
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+function argExprs(args: Node | null, localTypes: Record<string, string>): Expr[] {
+  if (!args) return [];
+  return args.namedChildren.filter((c): c is Node => !!c && !/comment/.test(c.type)).map((a) => exprOf(a, localTypes));
 }
 
 function collectBody(node: Node, calls: CallSite[], localTypes: Record<string, string>, ids: Set<string>): void {
@@ -291,14 +355,12 @@ function collectBody(node: Node, calls: CallSite[], localTypes: Record<string, s
     switch (n.type) {
       case "method_invocation": {
         const obj = n.childForFieldName("object");
-        const receiverType =
-          obj?.type === "object_creation_expression" ? simpleType(obj.childForFieldName("type")?.text ?? "?") : undefined;
         calls.push({
           name: n.childForFieldName("name")?.text ?? "?",
           receiver: obj ? obj.text.replace(/\s+/g, "") : null,
-          ...(receiverType ? { receiverType } : {}),
+          recv: obj ? exprOf(obj, localTypes) : null,
           arity: argCount(n.childForFieldName("arguments")),
-          argTypes: argTypes(n.childForFieldName("arguments"), localTypes),
+          args: argExprs(n.childForFieldName("arguments"), localTypes),
           line: line(n),
         });
         break;
@@ -307,14 +369,16 @@ function collectBody(node: Node, calls: CallSite[], localTypes: Record<string, s
         calls.push({
           name: simpleType(n.childForFieldName("type")?.text ?? "?"),
           receiver: "new",
+          recv: null,
+          newType: typeText(n.childForFieldName("type")?.text ?? "?"),
           arity: argCount(n.childForFieldName("arguments")),
-          argTypes: argTypes(n.childForFieldName("arguments"), localTypes),
+          args: argExprs(n.childForFieldName("arguments"), localTypes),
           line: line(n),
         });
         break;
       }
       case "local_variable_declaration": {
-        const t = simpleType(n.childForFieldName("type")?.text ?? "?");
+        const t = typeText(n.childForFieldName("type")?.text ?? "?");
         for (const d of n.childrenForFieldName("declarator")) {
           const nm = d?.childForFieldName("name")?.text;
           if (nm) localTypes[nm] = t;
@@ -325,7 +389,7 @@ function collectBody(node: Node, calls: CallSite[], localTypes: Record<string, s
       case "catch_formal_parameter": {
         const t = n.childForFieldName("type") ?? n.namedChildren.find((c) => c?.type === "catch_type");
         const nm = n.childForFieldName("name");
-        if (t && nm) localTypes[nm.text] = simpleType(t.text.split("|")[0]);
+        if (t && nm) localTypes[nm.text] = typeText(t.text.split("|")[0]);
         break;
       }
       case "identifier":

@@ -377,3 +377,94 @@ describe("overloads and scope", () => {
     expect(r.outside.map((o) => o.text)).toEqual(["static class Inner {}"]);
   });
 });
+
+describe("type names and visibility", () => {
+  const REGEX = java([
+    "package org.ex.helper;",
+    "public class Regex {",
+    "  public static Regex compile(String s) {",
+    "    return new Regex();",
+    "  }",
+    "  public Matcher matcher(String in) {",
+    "    return null;",
+    "  }",
+    "  public interface Matcher {",
+    "    boolean find();",
+    "  }",
+    "}",
+  ]);
+
+  it("ignores static calls on fully qualified external types", async () => {
+    const dir = makeRepo(
+      { "src/org/ex/helper/Regex.java": java(["package org.ex.helper;", "public class Regex {", "}"]) },
+      {
+        "src/org/ex/helper/Regex.java": REGEX,
+        "src/org/ex/helper/Re2j.java": java([
+          "package org.ex.helper;",
+          "class Re2j {",
+          "  static Object make(String s) {",
+          "    return com.google.re2j.Pattern.compile(s);",
+          "  }",
+          "}",
+        ]),
+      },
+    );
+    const r = await analyzeRepo(dir, "main..feature");
+    expect(r.unresolved).toEqual([]);
+  });
+
+  it("does not confuse an imported external type with a changed class of the same simple name", async () => {
+    const dir = makeRepo(
+      { "src/org/ex/helper/Regex.java": java(["package org.ex.helper;", "public class Regex {", "}"]) },
+      {
+        "src/org/ex/helper/Regex.java": REGEX,
+        "src/org/ex/helper/Re2jMatcher.java": java([
+          "package org.ex.helper;",
+          "import com.google.re2j.Matcher;",
+          "class Re2jMatcher implements Regex.Matcher {",
+          "  private Matcher delegate;",
+          "  public boolean find() {",
+          "    return delegate.find();",
+          "  }",
+          "}",
+        ]),
+      },
+    );
+    const r = await analyzeRepo(dir, "main..feature");
+    const label = (id: string) => `${r.methods[id].className}.${r.methods[id].name}`;
+    expect(r.edges.map((e) => `${label(e.from)} -> ${label(e.to)}`)).not.toContain("Re2jMatcher.find -> Regex.Matcher.find");
+  });
+
+  it("uses the return type of a changed method for arguments and receivers", async () => {
+    const dir = makeRepo(
+      { "src/org/ex/helper/Regex.java": java(["package org.ex.helper;", "public class Regex {", "}"]) },
+      {
+        "src/org/ex/helper/Regex.java": REGEX,
+        "src/org/ex/select/Eval.java": java([
+          "package org.ex.select;",
+          "import org.ex.helper.Regex;",
+          "import java.util.regex.Pattern;",
+          "class Eval {",
+          "  private Regex pattern;",
+          "  Eval(Regex r) {",
+          "  }",
+          "  Eval(Pattern p) {",
+          "  }",
+          "  static Eval of(String s) {",
+          "    return new Eval(Regex.compile(s));",
+          "  }",
+          "  boolean matches(String s) {",
+          "    return pattern.matcher(s).find();",
+          "  }",
+          "}",
+        ]),
+      },
+    );
+    const r = await analyzeRepo(dir, "main..feature");
+    expect(r.unresolved).toEqual([]);
+    const label = (id: string) => `${r.methods[id].className}.${r.methods[id].name}(${r.methods[id].paramTypes.join(",")})`;
+    const edges = r.edges.map((e) => `${label(e.from)} -> ${label(e.to)}`);
+    expect(edges).toContain("Eval.of(String) -> Eval.<init>(Regex)");
+    expect(edges).toContain("Eval.matches(String) -> Regex.Matcher.find()");
+  });
+});
