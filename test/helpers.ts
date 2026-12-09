@@ -6,9 +6,10 @@ import { join, dirname } from "node:path";
 export type Files = Record<string, string | null>;
 
 const created: string[] = [];
-process.on("exit", () => {
-  for (const d of created) rmSync(d, { recursive: true, force: true });
-});
+
+export function cleanupRepos(): void {
+  for (const d of created.splice(0)) rmSync(d, { recursive: true, force: true });
+}
 
 function git(dir: string, ...args: string[]): string {
   return execFileSync("git", args, {
