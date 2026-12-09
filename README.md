@@ -23,3 +23,7 @@ flow main..feature-branch --open   # step through it in a local browser view
 3. Entry points are changed methods that no other changed method calls. From each one, follow the calls forward.
 
 The approach is inspired by *CG-Diff: Organizing Code Changes Around Call Graphs* (Gyawali, Hayatpur, Polikarpova, 2026).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
