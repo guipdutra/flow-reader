@@ -526,3 +526,29 @@ describe("inherited member types and evaluation order", () => {
     expect(order).toEqual(["make", "arg", "use"]);
   });
 });
+
+describe("JDK argument types", () => {
+  it("never passes a JDK type where a class from the diff is expected", async () => {
+    const dir = makeRepo(
+      { "src/p/Rx.java": java(["package p;", "public class Rx {", "}"]) },
+      {
+        "src/p/Rx.java": java(["package p;", "public class Rx {", "  Rx() {", "  }", "}"]),
+        "src/p/Ev.java": java([
+          "package p;",
+          "import java.util.regex.Pattern;",
+          "class Ev {",
+          "  Ev(String k, Pattern p) {",
+          "  }",
+          "  Ev(String k, Rx r) {",
+          "  }",
+          "  static Ev of(String k, Pattern p) {",
+          "    return new Ev(k, p);",
+          "  }",
+          "}",
+        ]),
+      },
+    );
+    const r = await analyzeRepo(dir, "main..feature");
+    expect(r.unresolved).toEqual([]);
+  });
+});

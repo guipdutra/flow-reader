@@ -153,8 +153,16 @@ export function resolveCalls(
 
   const pick = (cands: ChangedMethod[], args: (string | null)[]) => {
     if (cands.length < 2) return cands;
+    const supers = (c: string) => supertypesBySimple.get(c) ?? null;
     const ok = cands.filter((x) =>
-      x.paramTypes.every((p, i) => compatible(args[i] ?? null, p, (c) => supertypesBySimple.get(c) ?? null)),
+      x.paramTypes.every((p, i) => {
+        const arg = args[i] ?? null;
+        // A JDK class can't extend or implement a type from this codebase.
+        if (arg?.startsWith(`${EXT}java.`) || arg?.startsWith(`${EXT}javax.`)) {
+          if (supertypesBySimple.has(p)) return false;
+        }
+        return compatible(simpleName(arg), p, supers);
+      }),
     );
     return ok.length ? ok : cands;
   };
@@ -183,7 +191,7 @@ export function resolveCalls(
       );
       if (!candidates.length) continue;
 
-      const args = c.args.map((a) => simpleName(typeOf(a, ctx, m)));
+      const args = c.args.map((a) => typeOf(a, ctx, m));
       const callText = isNew ? `new ${c.name}` : c.receiver ? `${c.receiver}.${c.name}` : c.name;
       const fail = (reason: Unresolved["reason"], cands: ChangedMethod[]) =>
         unresolved.push({ from: m.id, call: callText, line: c.line, candidates: cands.map((x) => x.id), reason });
