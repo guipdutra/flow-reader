@@ -6,7 +6,8 @@
     "build": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
-    "flow": "tsx src/cli.ts"
+    "flow": "tsx src/cli.ts",
+    "prepare": "npm run build"
   },
   "repository": {
     "type": "git",
@@ -33,5 +34,10 @@
   },
   "engines": {
     "node": ">=20"
-  }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ]
 }
