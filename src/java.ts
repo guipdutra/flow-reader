@@ -1,0 +1,288 @@
+import { createRequire } from "node:module";
+import { Parser, Language, type Node } from "web-tree-sitter";
+
+export interface ImportInfo {
+  text: string;
+  simpleName: string;
+  line: number;
+}
+
+export interface FieldInfo {
+  name: string;
+  typeName: string;
+  className: string;
+  startLine: number;
+  endLine: number;
+}
+
+export interface ClassInfo {
+  name: string; // nested names joined with "."
+  kind: "class" | "interface" | "enum" | "record";
+  supertypes: string[];
+  startLine: number;
+  endLine: number;
+}
+
+export interface CallSite {
+  /** Method name, or the class name for `new X(...)`. */
+  name: string;
+  /** Receiver source text, "new" for constructor calls, null for bare calls. */
+  receiver: string | null;
+  arity: number;
+  line: number;
+}
+
+export interface MethodInfo {
+  id: string;
+  file: string;
+  className: string;
+  /** "<init>" for constructors. */
+  name: string;
+  arity: number;
+  paramTypes: string[];
+  startLine: number;
+  endLine: number;
+  isAbstract: boolean;
+  calls: CallSite[];
+  /** Declared simple type of each parameter and local variable. */
+  localTypes: Record<string, string>;
+  /** Identifiers used in the body (for attaching fields and imports). */
+  identifiers: Set<string>;
+}
+
+export interface JavaFile {
+  path: string;
+  packageName: string;
+  imports: ImportInfo[];
+  classes: ClassInfo[];
+  fields: FieldInfo[];
+  methods: MethodInfo[];
+}
+
+let parser: Parser | null = null;
+
+export async function initParser(): Promise<void> {
+  if (parser) return;
+  await Parser.init();
+  const require = createRequire(import.meta.url);
+  const lang = await Language.load(require.resolve("tree-sitter-java/tree-sitter-java.wasm"));
+  parser = new Parser();
+  parser.setLanguage(lang);
+}
+
+const TYPE_DECLS: Record<string, ClassInfo["kind"]> = {
+  class_declaration: "class",
+  interface_declaration: "interface",
+  enum_declaration: "enum",
+  record_declaration: "record",
+};
+
+const line = (n: Node) => n.startPosition.row + 1;
+const endLine = (n: Node) => n.endPosition.row + 1;
+
+/** Simple type name: drops generics, package qualifiers and array brackets. */
+export function simpleType(text: string): string {
+  let t = text.replace(/\s+/g, "");
+  // strip generic arguments (nested)
+  let prev = "";
+  while (prev !== t) {
+    prev = t;
+    t = t.replace(/<[^<>]*>/g, "");
+  }
+  t = t.replace(/\[\]/g, "").replace(/\.\.\.$/, "");
+  const parts = t.split(".");
+  return parts[parts.length - 1];
+}
+
+export function parseJava(path: string, source: string): JavaFile {
+  if (!parser) throw new Error("initParser() must be awaited first");
+  const tree = parser.parse(source);
+  if (!tree) throw new Error(`failed to parse ${path}`);
+  const root = tree.rootNode;
+
+  const file: JavaFile = { path, packageName: "", imports: [], classes: [], fields: [], methods: [] };
+
+  for (const child of root.namedChildren) {
+    if (!child) continue;
+    if (child.type === "package_declaration") {
+      const id = child.namedChildren.find((c) => c && /identifier/.test(c.type));
+      file.packageName = id?.text ?? "";
+    } else if (child.type === "import_declaration") {
+      const text = child.text.replace(/^import\s+/, "").replace(/;\s*$/, "").replace(/^static\s+/, "").trim();
+      const parts = text.split(".");
+      file.imports.push({ text, simpleName: parts[parts.length - 1], line: line(child) });
+    } else if (child.type in TYPE_DECLS) {
+      walkType(child, "", file);
+    }
+  }
+
+  // Disambiguate identical ids (e.g. same signature in two top-level types of one file).
+  const seen = new Map<string, number>();
+  for (const m of file.methods) {
+    const n = seen.get(m.id) ?? 0;
+    seen.set(m.id, n + 1);
+    if (n > 0) m.id = `${m.id}~${m.startLine}`;
+  }
+  return file;
+}
+
+function walkType(node: Node, outer: string, file: JavaFile): void {
+  const nameNode = node.childForFieldName("name");
+  const name = outer ? `${outer}.${nameNode?.text}` : (nameNode?.text ?? "?");
+  const supertypes: string[] = [];
+  for (const c of node.namedChildren) {
+    if (!c) continue;
+    if (c.type === "superclass" || c.type === "super_interfaces" || c.type === "extends_interfaces") {
+      collectTypes(c, supertypes);
+    }
+  }
+  file.classes.push({ name, kind: TYPE_DECLS[node.type], supertypes, startLine: line(node), endLine: endLine(node) });
+
+  const body = node.childForFieldName("body");
+  if (!body) return;
+  walkBody(body, name, file);
+}
+
+function walkBody(body: Node, className: string, file: JavaFile): void {
+  for (const member of body.namedChildren) {
+    if (!member) continue;
+    switch (member.type) {
+      case "method_declaration":
+      case "constructor_declaration":
+      case "compact_constructor_declaration":
+        file.methods.push(readMethod(member, className, file));
+        break;
+      case "field_declaration":
+      case "constant_declaration":
+        readFields(member, className, file);
+        break;
+      case "enum_body_declarations":
+        walkBody(member, className, file);
+        break;
+      default:
+        if (member.type in TYPE_DECLS) walkType(member, className, file);
+    }
+  }
+}
+
+function collectTypes(node: Node, out: string[]): void {
+  for (const c of node.namedChildren) {
+    if (!c) continue;
+    if (c.type === "type_list") collectTypes(c, out);
+    else out.push(simpleType(c.text));
+  }
+}
+
+function readFields(node: Node, className: string, file: JavaFile): void {
+  const typeName = simpleType(node.childForFieldName("type")?.text ?? "");
+  for (const d of node.childrenForFieldName("declarator")) {
+    if (!d) continue;
+    file.fields.push({
+      name: d.childForFieldName("name")?.text ?? "?",
+      typeName,
+      className,
+      startLine: line(node),
+      endLine: endLine(node),
+    });
+  }
+}
+
+function readMethod(node: Node, className: string, file: JavaFile): MethodInfo {
+  const isCtor = node.type !== "method_declaration";
+  const name = isCtor ? "<init>" : (node.childForFieldName("name")?.text ?? "?");
+  const localTypes: Record<string, string> = {};
+  const paramTypes: string[] = [];
+  const params = node.childForFieldName("parameters");
+  if (params) {
+    for (const p of params.namedChildren) {
+      if (!p) continue;
+      if (p.type === "formal_parameter" || p.type === "spread_parameter") {
+        const typeNode = p.childForFieldName("type") ?? p.namedChildren.find((c) => c && /type/.test(c.type));
+        const t = simpleType(typeNode?.text ?? "?");
+        paramTypes.push(t);
+        const nameNode =
+          p.childForFieldName("name") ??
+          p.namedChildren.find((c) => c?.type === "variable_declarator")?.childForFieldName("name");
+        if (nameNode) localTypes[nameNode.text] = t;
+      }
+    }
+  }
+  const body = node.childForFieldName("body");
+  const calls: CallSite[] = [];
+  const identifiers = new Set<string>();
+  if (body) collectBody(body, calls, localTypes, identifiers);
+
+  const pkg = file.packageName ? `${file.packageName}.` : "";
+  return {
+    id: `${pkg}${className}#${name}(${paramTypes.join(",")})`,
+    file: file.path,
+    className,
+    name,
+    arity: paramTypes.length,
+    paramTypes,
+    startLine: line(node),
+    endLine: endLine(node),
+    isAbstract: !body,
+    calls,
+    localTypes,
+    identifiers,
+  };
+}
+
+function argCount(node: Node | null): number {
+  if (!node) return 0;
+  return node.namedChildren.filter((c) => c && c.type !== "comment" && c.type !== "line_comment" && c.type !== "block_comment").length;
+}
+
+function collectBody(node: Node, calls: CallSite[], localTypes: Record<string, string>, ids: Set<string>): void {
+  // Iterative pre-order walk keeps call order = source order.
+  const stack: Node[] = [node];
+  while (stack.length) {
+    const n = stack.pop()!;
+    switch (n.type) {
+      case "method_invocation": {
+        const obj = n.childForFieldName("object");
+        calls.push({
+          name: n.childForFieldName("name")?.text ?? "?",
+          receiver: obj ? obj.text.replace(/\s+/g, "") : null,
+          arity: argCount(n.childForFieldName("arguments")),
+          line: line(n),
+        });
+        break;
+      }
+      case "object_creation_expression": {
+        calls.push({
+          name: simpleType(n.childForFieldName("type")?.text ?? "?"),
+          receiver: "new",
+          arity: argCount(n.childForFieldName("arguments")),
+          line: line(n),
+        });
+        break;
+      }
+      case "local_variable_declaration": {
+        const t = simpleType(n.childForFieldName("type")?.text ?? "?");
+        for (const d of n.childrenForFieldName("declarator")) {
+          const nm = d?.childForFieldName("name")?.text;
+          if (nm) localTypes[nm] = t;
+        }
+        break;
+      }
+      case "enhanced_for_statement":
+      case "catch_formal_parameter": {
+        const t = n.childForFieldName("type") ?? n.namedChildren.find((c) => c?.type === "catch_type");
+        const nm = n.childForFieldName("name");
+        if (t && nm) localTypes[nm.text] = simpleType(t.text.split("|")[0]);
+        break;
+      }
+      case "identifier":
+      case "type_identifier":
+        ids.add(n.text);
+        break;
+    }
+    const kids = n.namedChildren;
+    for (let i = kids.length - 1; i >= 0; i--) {
+      const k = kids[i];
+      if (k) stack.push(k);
+    }
+  }
+}

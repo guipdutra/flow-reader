@@ -1,0 +1,37 @@
+{
+  "name": "flow-reader",
+  "version": "0.1.0",
+  "description": "Read a large Java diff in call order instead of file order.",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "flow": "tsx src/cli.ts"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/guipdutra/flow-reader.git"
+  },
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/guipdutra/flow-reader/issues"
+  },
+  "homepage": "https://github.com/guipdutra/flow-reader#readme",
+  "dependencies": {
+    "tree-sitter-java": "^0.23.5",
+    "web-tree-sitter": "^0.27.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "type": "module",
+  "bin": {
+    "flow": "dist/cli.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
