@@ -525,6 +525,8 @@ function buildChains(methods: Record<string, ChangedMethod>, edges: Edge[]): { c
     }
   }
 
+  loose.sort((a, b) => methods[a].file.localeCompare(methods[b].file) || methods[a].startLine - methods[b].startLine);
+
   const chains: Chain[] = [];
   const build = (id: string, chainIdx: number, via?: Edge): ChainNode => {
     const base: ChainNode = { id, ref: false, children: [] };
