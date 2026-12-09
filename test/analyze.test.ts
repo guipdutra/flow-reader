@@ -552,3 +552,28 @@ describe("JDK argument types", () => {
     expect(r.unresolved).toEqual([]);
   });
 });
+
+describe("explicit constructor calls", () => {
+  it("links super(...) and this(...) to the matching constructors", async () => {
+    const dir = makeRepo(
+      { "src/p/Base.java": java(["package p;", "class Base {", "}"]) },
+      {
+        "src/p/Base.java": java(["package p;", "class Base {", "  Base(int x) {", "  }", "}"]),
+        "src/p/Sub.java": java([
+          "package p;",
+          "class Sub extends Base {",
+          "  Sub() {",
+          "    this(1);",
+          "  }",
+          "  Sub(int x) {",
+          "    super(x);",
+          "  }",
+          "}",
+        ]),
+      },
+    );
+    const r = await analyzeRepo(dir, "main..feature");
+    const label = (id: string) => `${r.methods[id].className}(${r.methods[id].paramTypes.join(",")})`;
+    expect(r.edges.map((e) => `${label(e.from)} -> ${label(e.to)}`).sort()).toEqual(["Sub() -> Sub(int)", "Sub(int) -> Base(int)"]);
+  });
+});

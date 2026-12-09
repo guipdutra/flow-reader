@@ -192,7 +192,13 @@ export function resolveCalls(
       if (!candidates.length) continue;
 
       const args = c.args.map((a) => typeOf(a, ctx, m));
-      const callText = isNew ? `new ${c.name}` : c.receiver ? `${c.receiver}.${c.name}` : c.name;
+      const callText = isNew
+        ? `new ${c.name}`
+        : c.name === "<init>"
+          ? (c.receiver ?? "this")
+          : c.receiver
+            ? `${c.receiver}.${c.name}`
+            : c.name;
       const fail = (reason: Unresolved["reason"], cands: ChangedMethod[]) =>
         unresolved.push({ from: m.id, call: callText, line: c.line, candidates: cands.map((x) => x.id), reason });
       const link = (cands: ChangedMethod[], via?: string) => {
@@ -211,6 +217,13 @@ export function resolveCalls(
       // Bare call, this.x(), super.x(): the caller's own class, enclosing classes, supertypes, static imports.
       if (c.receiver === null || c.receiver === "this" || c.receiver === "super") {
         const family = new Set<string>();
+        if (c.name === "<init>") {
+          // this(...) / super(...): only the class itself, or only its supertypes.
+          if (c.receiver === "this") family.add(callerFq);
+          else for (const s of classes.get(callerFq)?.supertypes ?? []) family.add(s);
+          link(candidates.filter((x) => family.has(classOf(x.id))));
+          continue;
+        }
         if (c.receiver !== "super") {
           const parts = m.className.split(".");
           for (let i = parts.length; i > 0; i--) family.add(qualify(file.packageName, parts.slice(0, i).join(".")));

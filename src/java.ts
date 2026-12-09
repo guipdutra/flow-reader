@@ -353,9 +353,22 @@ function collectBody(node: Node, calls: CallSite[], localTypes: Record<string, s
   const stack: Array<{ n: Node; exit: boolean }> = [{ n: node, exit: false }];
   while (stack.length) {
     const { n, exit } = stack.pop()!;
-    const isCall = n.type === "method_invocation" || n.type === "object_creation_expression";
+    const isCall =
+      n.type === "method_invocation" || n.type === "object_creation_expression" || n.type === "explicit_constructor_invocation";
     if (!exit && isCall) stack.push({ n, exit: true });
     if (exit) switch (n.type) {
+      case "explicit_constructor_invocation": {
+        const kind = n.childForFieldName("constructor")?.type === "super" ? "super" : "this";
+        calls.push({
+          name: "<init>",
+          receiver: kind,
+          recv: null,
+          arity: argCount(n.childForFieldName("arguments")),
+          args: argExprs(n.childForFieldName("arguments"), localTypes),
+          line: line(n),
+        });
+        break;
+      }
       case "method_invocation": {
         const obj = n.childForFieldName("object");
         calls.push({
