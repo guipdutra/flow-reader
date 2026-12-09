@@ -28,6 +28,8 @@ export interface CallSite {
   name: string;
   /** Receiver source text, "new" for constructor calls, null for bare calls. */
   receiver: string | null;
+  /** Receiver type when it is syntactically obvious, e.g. `new X().m()`. */
+  receiverType?: string;
   arity: number;
   line: number;
 }
@@ -211,6 +213,10 @@ function readMethod(node: Node, className: string, file: JavaFile): MethodInfo {
   const calls: CallSite[] = [];
   const identifiers = new Set<string>();
   if (body) collectBody(body, calls, localTypes, identifiers);
+  // Types in the signature count as uses too (for attaching imports).
+  for (const sig of [params, node.childForFieldName("type")]) {
+    if (sig) collectBody(sig, [], {}, identifiers);
+  }
 
   const pkg = file.packageName ? `${file.packageName}.` : "";
   return {
@@ -242,9 +248,12 @@ function collectBody(node: Node, calls: CallSite[], localTypes: Record<string, s
     switch (n.type) {
       case "method_invocation": {
         const obj = n.childForFieldName("object");
+        const receiverType =
+          obj?.type === "object_creation_expression" ? simpleType(obj.childForFieldName("type")?.text ?? "?") : undefined;
         calls.push({
           name: n.childForFieldName("name")?.text ?? "?",
           receiver: obj ? obj.text.replace(/\s+/g, "") : null,
+          ...(receiverType ? { receiverType } : {}),
           arity: argCount(n.childForFieldName("arguments")),
           line: line(n),
         });
