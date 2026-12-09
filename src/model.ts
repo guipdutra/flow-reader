@@ -73,7 +73,7 @@ export interface Chain {
 export interface OutsideChange {
   file: string;
   kind: "import" | "field" | "other";
-  side: "added" | "removed";
+  side: "added" | "removed" | "modified";
   /** Import simple name, field name, or "" for other. */
   name: string;
   startLine: number;

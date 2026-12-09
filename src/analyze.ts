@@ -225,7 +225,36 @@ function outsideChanges(f: FileCtx, removedOutside: number[]): OutsideChange[] {
       out.push({ file: base.path, kind: "other", side: "removed", name: "", startLine: start, endLine: end, text: `${end - start + 1} line(s) removed` });
     }
   }
-  return out;
+  return mergeModified(out, f);
+}
+
+/** An outside change removed and re-added in the same place is one "modified" item. */
+function mergeModified(items: OutsideChange[], f: FileCtx): OutsideChange[] {
+  const drop = new Set<OutsideChange>();
+  for (const rem of items) {
+    if (rem.side !== "removed" || drop.has(rem)) continue;
+    let match: OutsideChange | undefined;
+    if (rem.kind === "field" || rem.kind === "import") {
+      match = items.find((a) => a.side === "added" && a.kind === rem.kind && a.name === rem.name && !drop.has(a));
+    } else {
+      const hunk = f.diff.hunks.find((h) => rem.startLine >= h.oldStart && rem.startLine < h.oldStart + h.oldCount);
+      if (hunk) {
+        match = items.find(
+          (a) =>
+            a.side === "added" &&
+            a.kind === "other" &&
+            !drop.has(a) &&
+            a.startLine >= hunk.newStart &&
+            a.startLine < hunk.newStart + hunk.newCount,
+        );
+      }
+    }
+    if (match) {
+      match.side = "modified";
+      drop.add(rem);
+    }
+  }
+  return items.filter((x) => !drop.has(x));
 }
 
 function runs(lines: number[]): Array<[number, number]> {
@@ -241,7 +270,7 @@ function runs(lines: number[]): Array<[number, number]> {
 
 function attachOutside(outside: OutsideChange[], infos: Map<string, { info: MethodInfo; file: JavaFile }>): void {
   for (const o of outside) {
-    if (o.side !== "added" || o.kind === "other" || !o.name || o.name === "*") continue;
+    if (o.side === "removed" || o.kind === "other" || !o.name || o.name === "*") continue;
     const sameFile = [...infos.values()]
       .filter((x) => x.file.path === o.file && x.info.identifiers.has(o.name))
       .sort((a, b) => a.info.startLine - b.info.startLine);

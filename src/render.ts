@@ -115,7 +115,8 @@ export function renderText(r: FlowResult, opts: RenderOptions): string {
     raw("");
     raw(c("cyan", "Outside methods"));
     for (const o of r.outside) {
-      const what = o.kind === "other" ? o.text : `${o.side === "removed" ? "removed " : ""}${o.kind} ${o.name}`;
+      const sideWord = o.side === "added" ? "" : `${o.side} `;
+      const what = o.kind === "other" ? `${o.side === "modified" ? "changed: " : ""}${o.text}` : `${sideWord}${o.kind} ${o.name}`;
       const to = o.attachedTo ? `  → ${labelOf(r.methods[o.attachedTo])}` : "";
       const range = o.endLine > o.startLine ? `${o.startLine}-${o.endLine}` : `${o.startLine}`;
       raw(`  ${c("dim", `${basename(o.file)}:${range}`)}  ${what}${to}`);

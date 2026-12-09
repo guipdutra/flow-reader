@@ -298,3 +298,17 @@ describe("working tree mode", () => {
     expect(r.headLabel).toBe("working tree");
   });
 });
+
+describe("outside-method changes", () => {
+  it("reports a changed class header or field as one modified item, not added + removed", async () => {
+    const dir = makeRepo(
+      { "S.java": java(["public class S {", "  private int count;", "  void a() {", "  }", "}"]) },
+      { "S.java": java(["public final class S {", "  private long count;", "  void a() {", "  }", "}"]) },
+    );
+    const r = await analyzeRepo(dir, "main..feature");
+    expect(r.outside.map((o) => `${o.side}:${o.kind}:${o.kind === "other" ? o.text : o.name}`)).toEqual([
+      "modified:other:public final class S {",
+      "modified:field:count",
+    ]);
+  });
+});
