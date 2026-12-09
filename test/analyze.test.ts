@@ -468,3 +468,61 @@ describe("type names and visibility", () => {
     expect(edges).toContain("Eval.matches(String) -> Regex.Matcher.find()");
   });
 });
+
+describe("inherited member types and evaluation order", () => {
+  it("resolves a nested type inherited from the superclass of an enclosing class", async () => {
+    const dir = makeRepo(
+      { "src/p/Regex.java": java(["package p;", "public class Regex {", "}"]) },
+      {
+        "src/p/Regex.java": java([
+          "package p;",
+          "public class Regex {",
+          "  public interface Matcher {",
+          "    boolean find();",
+          "  }",
+          "}",
+        ]),
+        "src/p/Re2j.java": java([
+          "package p;",
+          "final class Re2j extends Regex {",
+          "  private static final class M implements Matcher {",
+          "    public boolean find() {",
+          "      return true;",
+          "    }",
+          "  }",
+          "}",
+        ]),
+      },
+    );
+    const r = await analyzeRepo(dir, "main..feature");
+    const label = (id: string) => `${r.methods[id].className}.${r.methods[id].name}`;
+    expect(r.edges.map((e) => `${label(e.from)} -> ${label(e.to)}`)).toContain("Regex.Matcher.find -> Re2j.M.find");
+  });
+
+  it("lists calls in evaluation order: receiver and arguments before the call itself", async () => {
+    const dir = makeRepo(
+      { "O.java": java(["class O {", "}"]) },
+      {
+        "O.java": java([
+          "class O {",
+          "  O make() {",
+          "    return this;",
+          "  }",
+          "  O arg() {",
+          "    return this;",
+          "  }",
+          "  void use(O o) {",
+          "  }",
+          "  void top() {",
+          "    make().use(arg());",
+          "  }",
+          "}",
+        ]),
+      },
+    );
+    const r = await analyzeRepo(dir, "main..feature");
+    const top = Object.values(r.methods).find((m) => m.name === "top")!;
+    const order = r.edges.filter((e) => e.from === top.id).map((e) => r.methods[e.to].name);
+    expect(order).toEqual(["make", "arg", "use"]);
+  });
+});

@@ -83,6 +83,18 @@ export function resolveCalls(
       const fq = qualify(pkg, [...parts.slice(0, i), head].join("."));
       if (classes.has(fq)) return withSuffix(fq);
     }
+    // Member types inherited from the supertypes of enclosing classes.
+    for (let i = parts.length; i > 0; i--) {
+      const seen = new Set<string>();
+      const stack = [...(classes.get(qualify(pkg, parts.slice(0, i).join(".")))?.supertypes ?? [])];
+      while (stack.length) {
+        const sup = stack.pop()!;
+        if (seen.has(sup) || sup.startsWith(EXT)) continue;
+        seen.add(sup);
+        if (classes.has(`${sup}.${head}`)) return withSuffix(`${sup}.${head}`);
+        stack.push(...(classes.get(sup)?.supertypes ?? []));
+      }
+    }
     const imp = ctx.file.imports.find((x) => x.simpleName === head);
     if (imp) return withSuffix(imp.text);
     for (const w of ctx.file.imports.filter((x) => x.simpleName === "*")) {
@@ -92,9 +104,12 @@ export function resolveCalls(
     return EXT + typeName;
   };
 
-  for (const [fq, entry] of classes) {
-    const c = entry.file.classes.find((x) => qualify(entry.file.packageName, x.name) === fq)!;
-    entry.supertypes = c.supertypes.map((s) => fqOf(s, { file: entry.file, className: c.name }));
+  // Twice: the second pass can see member types inherited through supertypes found in the first.
+  for (let pass = 0; pass < 2; pass++) {
+    for (const [fq, entry] of classes) {
+      const c = entry.file.classes.find((x) => qualify(entry.file.packageName, x.name) === fq)!;
+      entry.supertypes = c.supertypes.map((s) => fqOf(s, { file: entry.file, className: c.name }));
+    }
   }
 
   const classOf = (id: string) => {

@@ -348,11 +348,14 @@ function argExprs(args: Node | null, localTypes: Record<string, string>): Expr[]
 }
 
 function collectBody(node: Node, calls: CallSite[], localTypes: Record<string, string>, ids: Set<string>): void {
-  // Iterative pre-order walk keeps call order = source order.
-  const stack: Node[] = [node];
+  // Iterative walk. Declarations are read on the way down; calls are recorded on the
+  // way up (after their receiver and arguments), which is Java's evaluation order.
+  const stack: Array<{ n: Node; exit: boolean }> = [{ n: node, exit: false }];
   while (stack.length) {
-    const n = stack.pop()!;
-    switch (n.type) {
+    const { n, exit } = stack.pop()!;
+    const isCall = n.type === "method_invocation" || n.type === "object_creation_expression";
+    if (!exit && isCall) stack.push({ n, exit: true });
+    if (exit) switch (n.type) {
       case "method_invocation": {
         const obj = n.childForFieldName("object");
         calls.push({
@@ -377,6 +380,9 @@ function collectBody(node: Node, calls: CallSite[], localTypes: Record<string, s
         });
         break;
       }
+    }
+    if (exit) continue;
+    switch (n.type) {
       case "local_variable_declaration": {
         const t = typeText(n.childForFieldName("type")?.text ?? "?");
         for (const d of n.childrenForFieldName("declarator")) {
@@ -400,7 +406,7 @@ function collectBody(node: Node, calls: CallSite[], localTypes: Record<string, s
     const kids = n.namedChildren;
     for (let i = kids.length - 1; i >= 0; i--) {
       const k = kids[i];
-      if (k) stack.push(k);
+      if (k) stack.push({ n: k, exit: false });
     }
   }
 }
