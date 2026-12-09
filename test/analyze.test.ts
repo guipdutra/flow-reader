@@ -312,3 +312,68 @@ describe("outside-method changes", () => {
     ]);
   });
 });
+
+describe("overloads and scope", () => {
+  it("picks the overload whose parameter types match the argument types", async () => {
+    const dir = makeRepo(
+      { "G.java": java(["class G {", "}"]) },
+      {
+        "G.java": java([
+          "class G {",
+          "  void top(Reader r) {",
+          "    from(\"json\", Foo.class);",
+          "    from(r, Foo.class);",
+          "    from(null, 3);",
+          "  }",
+          "  Object from(String s, Class c) {",
+          "    return null;",
+          "  }",
+          "  Object from(Reader r, Class c) {",
+          "    return null;",
+          "  }",
+          "  Object from(String s, int n) {",
+          "    return null;",
+          "  }",
+          "}",
+        ]),
+      },
+    );
+    const r = await analyzeRepo(dir, "main..feature");
+    expect(r.unresolved).toEqual([]);
+    const kids = r.chains[0].root.children.map((c) => r.methods[c.id].paramTypes.join(","));
+    expect(kids).toEqual(["String,Class", "Reader,Class", "String,int"]);
+  });
+
+  it("never links production code to methods in test files", async () => {
+    const dir = makeRepo(
+      { "src/main/java/P.java": java(["class P {", "}"]), "src/test/java/PTest.java": java(["class PTest {", "}"]) },
+      {
+        "src/main/java/P.java": java(["class P {", "  int run(java.util.List xs) {", "    return xs.stream().count();", "  }", "}"]),
+        "src/test/java/PTest.java": java(["class PTest {", "  long count() {", "    return 1;", "  }", "}"]),
+      },
+    );
+    const r = await analyzeRepo(dir, "main..feature");
+    expect(r.unresolved).toEqual([]);
+  });
+
+  it("counts a method's javadoc and annotations as part of the method", async () => {
+    const dir = makeRepo(
+      { "D.java": java(["class D {", "  void a() {", "  }", "}"]) },
+      { "D.java": java(["class D {", "  /**", "   * Does a.", "   */", "  void a() {", "  }", "}"]) },
+    );
+    const r = await analyzeRepo(dir, "main..feature");
+    expect(r.outside).toEqual([]);
+    const a = Object.values(r.methods)[0];
+    expect(a.added).toBe(3);
+    expect(a.startLine).toBe(5);
+  });
+
+  it("labels an outside change by its declaration, not by a leading comment or annotation", async () => {
+    const dir = makeRepo(
+      { "E.java": java(["class E {", "}"]) },
+      { "E.java": java(["class E {", "  @SuppressWarnings(\"x\")", "  static class Inner {}", "}"]) },
+    );
+    const r = await analyzeRepo(dir, "main..feature");
+    expect(r.outside.map((o) => o.text)).toEqual(["static class Inner {}"]);
+  });
+});

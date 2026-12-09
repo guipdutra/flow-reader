@@ -114,7 +114,20 @@ export function renderText(r: FlowResult, opts: RenderOptions): string {
   if (r.outside.length) {
     raw("");
     raw(c("cyan", "Outside methods"));
+    const importsByFile = new Map<string, string[]>();
     for (const o of r.outside) {
+      if (o.kind !== "import") continue;
+      const sign = o.side === "removed" ? "−" : o.side === "modified" ? "~" : "+";
+      if (!importsByFile.has(o.file)) importsByFile.set(o.file, []);
+      importsByFile.get(o.file)!.push(`${sign}${o.name}`);
+    }
+    const order = (x: string) => (x[0] === "+" ? 0 : x[0] === "~" ? 1 : 2);
+    for (const [file, names] of importsByFile) {
+      names.sort((a, b) => order(a) - order(b) || a.localeCompare(b));
+      raw(`  ${c("dim", basename(file))}  imports ${names.join(" ")}`);
+    }
+    for (const o of r.outside) {
+      if (o.kind === "import") continue;
       const sideWord = o.side === "added" ? "" : `${o.side} `;
       const what = o.kind === "other" ? `${o.side === "modified" ? "changed: " : ""}${o.text}` : `${sideWord}${o.kind} ${o.name}`;
       const to = o.attachedTo ? `  → ${labelOf(r.methods[o.attachedTo])}` : "";

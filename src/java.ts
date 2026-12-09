@@ -31,6 +31,11 @@ export interface CallSite {
   /** Receiver type when it is syntactically obvious, e.g. `new X().m()`. */
   receiverType?: string;
   arity: number;
+  /**
+   * Static type of each argument when obvious: a simple type name, "@name" for an
+   * identifier to look up later (e.g. a field), "null" for the null literal, or null if unknown.
+   */
+  argTypes: (string | null)[];
   line: number;
 }
 
@@ -44,6 +49,8 @@ export interface MethodInfo {
   paramTypes: string[];
   startLine: number;
   endLine: number;
+  /** First line of the javadoc/comments directly above the method (or startLine). */
+  spanStart: number;
   isAbstract: boolean;
   calls: CallSite[];
   /** Declared simple type of each parameter and local variable. */
@@ -218,6 +225,13 @@ function readMethod(node: Node, className: string, file: JavaFile): MethodInfo {
     if (sig) collectBody(sig, [], {}, identifiers);
   }
 
+  // Comments directly above the method (javadoc) belong to it.
+  let spanStart = line(node);
+  for (let prev = node.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
+    if (!/comment/.test(prev.type) || endLine(prev) < spanStart - 1) break;
+    spanStart = line(prev);
+  }
+
   const pkg = file.packageName ? `${file.packageName}.` : "";
   return {
     id: `${pkg}${className}#${name}(${paramTypes.join(",")})`,
@@ -228,6 +242,7 @@ function readMethod(node: Node, className: string, file: JavaFile): MethodInfo {
     paramTypes,
     startLine: line(node),
     endLine: endLine(node),
+    spanStart,
     isAbstract: !body,
     calls,
     localTypes,
@@ -238,6 +253,34 @@ function readMethod(node: Node, className: string, file: JavaFile): MethodInfo {
 function argCount(node: Node | null): number {
   if (!node) return 0;
   return node.namedChildren.filter((c) => c && c.type !== "comment" && c.type !== "line_comment" && c.type !== "block_comment").length;
+}
+
+const LITERAL_TYPES: Record<string, string> = {
+  string_literal: "String",
+  text_block: "String",
+  character_literal: "char",
+  true: "boolean",
+  false: "boolean",
+  class_literal: "Class",
+  null_literal: "null",
+};
+
+function argTypes(args: Node | null, localTypes: Record<string, string>): (string | null)[] {
+  if (!args) return [];
+  return args.namedChildren
+    .filter((c): c is Node => !!c && !/comment/.test(c.type))
+    .map((a) => {
+      if (a.type in LITERAL_TYPES) return LITERAL_TYPES[a.type];
+      if (a.type === "decimal_integer_literal" || a.type === "hex_integer_literal") return /[lL]$/.test(a.text) ? "long" : "int";
+      if (a.type === "decimal_floating_point_literal") return /[fF]$/.test(a.text) ? "float" : "double";
+      if (a.type === "object_creation_expression") return simpleType(a.childForFieldName("type")?.text ?? "?");
+      if (a.type === "cast_expression") return simpleType(a.childForFieldName("type")?.text ?? "?");
+      if (a.type === "identifier") return localTypes[a.text] ?? `@${a.text}`;
+      if (a.type === "field_access" && a.childForFieldName("object")?.type === "this") {
+        return `@${a.childForFieldName("field")?.text}`;
+      }
+      return null;
+    });
 }
 
 function collectBody(node: Node, calls: CallSite[], localTypes: Record<string, string>, ids: Set<string>): void {
@@ -255,6 +298,7 @@ function collectBody(node: Node, calls: CallSite[], localTypes: Record<string, s
           receiver: obj ? obj.text.replace(/\s+/g, "") : null,
           ...(receiverType ? { receiverType } : {}),
           arity: argCount(n.childForFieldName("arguments")),
+          argTypes: argTypes(n.childForFieldName("arguments"), localTypes),
           line: line(n),
         });
         break;
@@ -264,6 +308,7 @@ function collectBody(node: Node, calls: CallSite[], localTypes: Record<string, s
           name: simpleType(n.childForFieldName("type")?.text ?? "?"),
           receiver: "new",
           arity: argCount(n.childForFieldName("arguments")),
+          argTypes: argTypes(n.childForFieldName("arguments"), localTypes),
           line: line(n),
         });
         break;

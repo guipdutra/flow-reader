@@ -83,3 +83,16 @@ describe("renderText", () => {
     expect(text).toMatch(/X\.shared\(\)\s+→ shown in chain 1/);
   });
 });
+
+describe("renderText outside imports", () => {
+  it("groups import changes per file on one line", async () => {
+    const dir = makeRepo(
+      { "I.java": java(["import java.util.Queue;", "import java.util.Set;", "class I {", "  void a() {", "  }", "}"]) },
+      { "I.java": java(["import java.util.List;", "import java.util.Map;", "class I {", "  void a() {", "    List x = null;", "  }", "}"]) },
+    );
+    const r = await analyzeRepo(dir, "main..feature");
+    const text = renderText(r, { color: false });
+    expect(text).toMatch(/\n {2}I\.java {2}imports \+List \+Map −Queue −Set\n?/);
+    expect(text).not.toMatch(/import List/);
+  });
+});

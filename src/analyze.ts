@@ -38,6 +38,11 @@ function within(line: number, m: { startLine: number; endLine: number }): boolea
   return line >= m.startLine && line <= m.endLine;
 }
 
+/** Like within(), but counts the method's javadoc as part of it. */
+function withinSpan(line: number, m: MethodInfo): boolean {
+  return line >= m.spanStart && line <= m.endLine;
+}
+
 export function analyze(snap: Snapshot): FlowResult {
   const otherFiles: OtherFile[] = [];
   const files: FileCtx[] = [];
@@ -76,7 +81,7 @@ export function analyze(snap: Snapshot): FlowResult {
     const removedOutside: number[] = [];
     for (const h of f.diff.hunks) {
       for (const ol of rangeLines(h.oldStart, h.oldCount)) {
-        const bm = baseMethods.find((m) => within(ol, m));
+        const bm = baseMethods.find((m) => withinSpan(ol, m));
         if (!bm) {
           removedOutside.push(ol);
           continue;
@@ -103,7 +108,7 @@ export function analyze(snap: Snapshot): FlowResult {
 
     for (const hm of headMethods) {
       let addedCount = 0;
-      for (const l of f.added) if (within(l, hm)) addedCount++;
+      for (const l of f.added) if (withinSpan(l, hm)) addedCount++;
       const removed = removedBy.get(hm.id) ?? 0;
       if (addedCount === 0 && removed === 0) continue;
       const existed = baseMethods.some((b) => b.id === hm.id || (b.className === hm.className && b.name === hm.name));
@@ -165,7 +170,7 @@ function outsideChanges(f: FileCtx, removedOutside: number[]): OutsideChange[] {
   const headLines = f.headSrc?.split("\n") ?? [];
 
   if (head) {
-    const inMethod = (l: number) => head.methods.some((m) => within(l, m));
+    const inMethod = (l: number) => head.methods.some((m) => withinSpan(l, m));
     const others: number[] = [];
     for (const l of [...f.added].sort((a, b) => a - b)) {
       if (inMethod(l)) continue;
@@ -199,7 +204,7 @@ function outsideChanges(f: FileCtx, removedOutside: number[]): OutsideChange[] {
       others.push(l);
     }
     for (const [start, end] of runs(others)) {
-      out.push({ file: head.path, kind: "other", side: "added", name: "", startLine: start, endLine: end, text: (headLines[start - 1] ?? "").trim() });
+      out.push({ file: head.path, kind: "other", side: "added", name: "", startLine: start, endLine: end, text: describeRun(headLines, start, end) });
     }
   }
 
@@ -257,6 +262,17 @@ function mergeModified(items: OutsideChange[], f: FileCtx): OutsideChange[] {
   return items.filter((x) => !drop.has(x));
 }
 
+const NOT_A_DECLARATION = /^\s*(\/\/|\/\*|\*|@)/;
+
+/** The first line of a run that says what it is: skips comments and annotations. */
+function describeRun(lines: string[], start: number, end: number): string {
+  for (let l = start; l <= end; l++) {
+    const t = (lines[l - 1] ?? "").trim();
+    if (t && !NOT_A_DECLARATION.test(t)) return t;
+  }
+  return (lines[start - 1] ?? "").trim();
+}
+
 function runs(lines: number[]): Array<[number, number]> {
   const sorted = [...new Set(lines)].sort((a, b) => a - b);
   const out: Array<[number, number]> = [];
@@ -305,11 +321,19 @@ function resolveCalls(
   };
 
   for (const { info: m, file } of infos.values()) {
+    const callerIsTest = methods[m.id].isTest;
     for (const c of m.calls) {
+      const args = resolveArgs(c, m, file);
+      const pick = (cands: ChangedMethod[]) => (cands.length > 1 ? byArgTypes(cands, args, supertypesOf) : cands);
       const isNew = c.receiver === "new";
       const name = isNew ? "<init>" : c.name;
       const candidates = changed.filter(
-        (x) => x.name === name && x.arity === c.arity && x.id !== m.id && (!isNew || lastSeg(x.className) === c.name),
+        (x) =>
+          x.name === name &&
+          x.arity === c.arity &&
+          x.id !== m.id &&
+          (!isNew || lastSeg(x.className) === c.name) &&
+          (callerIsTest || !x.isTest),
       );
       if (!candidates.length) continue;
 
@@ -318,11 +342,11 @@ function resolveCalls(
         unresolved.push({ from: m.id, call: callText, line: c.line, candidates: cands.map((x) => x.id), reason });
 
       if (isNew) {
-        if (candidates.length === 1) addEdge({ from: m.id, to: candidates[0].id, line: c.line });
-        else fail("overload", candidates);
+        const picked = pick(candidates);
+        if (picked.length === 1) addEdge({ from: m.id, to: picked[0].id, line: c.line });
+        else fail("overload", picked);
         continue;
       }
-
       // Bare call, this.x(), super.x(): the method's own class family.
       if (c.receiver === null || c.receiver === "this" || c.receiver === "super") {
         const family = new Set<string>();
@@ -337,7 +361,7 @@ function resolveCalls(
             if (segs.length >= 2) family.add(segs[segs.length - 2]);
           }
         }
-        const inFamily = candidates.filter((x) => family.has(x.className) || family.has(lastSeg(x.className)));
+        const inFamily = pick(candidates.filter((x) => family.has(x.className) || family.has(lastSeg(x.className))));
         if (inFamily.length === 1) addEdge({ from: m.id, to: inFamily[0].id, line: c.line });
         else if (inFamily.length > 1) fail("overload", inFamily);
         // Not in family: a method of an unchanged supertype or another class; not shown.
@@ -349,7 +373,7 @@ function resolveCalls(
         fail("unknown-receiver", candidates);
         continue;
       }
-      const byName = candidates.filter((x) => lastSeg(x.className) === type);
+      const byName = pick(candidates.filter((x) => lastSeg(x.className) === type));
       if (byName.length === 1) {
         addEdge({ from: m.id, to: byName[0].id, line: c.line });
         continue;
@@ -381,6 +405,67 @@ function resolveCalls(
 
   edges.sort((a, b) => a.from.localeCompare(b.from) || a.line - b.line);
   return { edges, unresolved };
+}
+
+const BOXES: Record<string, string> = {
+  int: "Integer",
+  long: "Long",
+  boolean: "Boolean",
+  double: "Double",
+  float: "Float",
+  char: "Character",
+  short: "Short",
+  byte: "Byte",
+};
+const PRIMITIVES = new Set(Object.keys(BOXES));
+
+function resolveArgs(c: CallSite, m: MethodInfo, file: JavaFile): (string | null)[] {
+  return c.argTypes.map((t) => {
+    if (t === null || !t.startsWith("@")) return t;
+    const name = t.slice(1);
+    const field =
+      file.fields.find((f) => f.name === name && f.className === m.className) ?? file.fields.find((f) => f.name === name);
+    return field ? field.typeName : null;
+  });
+}
+
+// Final JDK types: nothing else can be passed where they are expected, and they
+// can only be passed where they (or one of their few supertypes) are expected.
+const FINAL_SUPERS: Record<string, string[]> = {
+  String: ["CharSequence", "Comparable", "Serializable", "Constable"],
+  Class: ["Type", "GenericDeclaration", "AnnotatedElement", "Serializable"],
+  Integer: ["Number", "Comparable", "Serializable"],
+  Long: ["Number", "Comparable", "Serializable"],
+  Double: ["Number", "Comparable", "Serializable"],
+  Float: ["Number", "Comparable", "Serializable"],
+  Short: ["Number", "Comparable", "Serializable"],
+  Byte: ["Number", "Comparable", "Serializable"],
+  Boolean: ["Comparable", "Serializable"],
+  Character: ["Comparable", "Serializable"],
+};
+
+function compatible(arg: string | null, param: string, supertypesOf: (c: string) => string[]): boolean {
+  if (arg === null) return true;
+  if (arg === param || param === "Object") return true;
+  if (/^[A-Z][A-Z0-9]?$/.test(param)) return true; // type variable like T, E, K
+  if (arg === "null") return !PRIMITIVES.has(param);
+  if (BOXES[arg] === param || BOXES[param] === arg) return true;
+  const widen: Record<string, string[]> = { int: ["long", "float", "double"], long: ["float", "double"], float: ["double"], char: ["int", "long"] };
+  if (widen[arg]?.includes(param)) return true;
+  if (supertypesOf(arg).includes(param)) return true;
+  if (PRIMITIVES.has(arg)) {
+    const boxed = BOXES[arg];
+    return param === "Number" ? arg !== "boolean" && arg !== "char" : FINAL_SUPERS[boxed]?.includes(param) ?? false;
+  }
+  if (PRIMITIVES.has(param) || param in FINAL_SUPERS) return false;
+  if (arg in FINAL_SUPERS) return FINAL_SUPERS[arg].includes(param);
+  return true; // relationship between two non-JDK types we can't see: don't rule it out
+}
+
+/** Keeps the overloads whose parameters accept the argument types; returns all if none or no info. */
+function byArgTypes(cands: ChangedMethod[], args: (string | null)[], supertypesOf: (c: string) => string[]): ChangedMethod[] {
+  const ok = cands.filter((x) => x.paramTypes.every((p, i) => compatible(args[i] ?? null, p, supertypesOf)));
+  return ok.length ? ok : cands;
 }
 
 function receiverType(c: CallSite, m: MethodInfo, file: JavaFile): string | undefined {
