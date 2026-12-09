@@ -170,6 +170,7 @@ function outsideChanges(f: FileCtx, removedOutside: number[]): OutsideChange[] {
     for (const l of [...f.added].sort((a, b) => a - b)) {
       if (inMethod(l)) continue;
       const imp = head.imports.find((i) => i.line === l);
+      if (imp && f.diff.status === "added") continue; // a new file's imports are scaffolding
       if (imp) {
         out.push({ file: head.path, kind: "import", side: "added", name: imp.simpleName, startLine: l, endLine: l, text: `import ${imp.text}` });
         continue;

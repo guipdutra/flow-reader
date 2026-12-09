@@ -5,6 +5,11 @@ import { join, dirname } from "node:path";
 
 export type Files = Record<string, string | null>;
 
+const created: string[] = [];
+process.on("exit", () => {
+  for (const d of created) rmSync(d, { recursive: true, force: true });
+});
+
 function git(dir: string, ...args: string[]): string {
   return execFileSync("git", args, {
     cwd: dir,
@@ -37,6 +42,7 @@ export function writeFiles(dir: string, files: Files): void {
  */
 export function makeRepo(base: Files, head: Files, opts: { commitHead?: boolean } = {}): string {
   const dir = mkdtempSync(join(tmpdir(), "flow-reader-test-"));
+  created.push(dir);
   git(dir, "init", "-q", "-b", "main");
   writeFiles(dir, base);
   git(dir, "add", "-A");
